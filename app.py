@@ -130,7 +130,8 @@ CUSTOM_CSS = """
     border-left: 3px solid #38bdf8;
     box-shadow: 0 2px 10px rgba(56, 189, 248, 0.12);
 }
-[data-testid="stSidebar"] div[role="radiogroup"] > label > div:first-child {
+[data-testid="stSidebar"] div[role="radiogroup"] > label > div:first-child,
+[data-testid="stSidebar"] div[role="radiogroup"] > label input[type="radio"] {
     display: none !important;
 }
 [data-testid="stSidebar"] div[role="radiogroup"] > label p {
@@ -545,45 +546,83 @@ def render_microphone() -> None:
             "Works on **Streamlit Cloud and local browsers**. Your browser asks directly for "
             "microphone & camera permission — no server-side PortAudio devices required."
         )
-        bc1, bc2 = st.columns(2)
+        # Browser Capture Settings (matching Local Hardware options)
+        opt1, opt2, opt3 = st.columns([1.1, 1.0, 1.0])
+        with opt1:
+            b_target_sr = st.selectbox(
+                "Target Sample Rate (Hz)",
+                SUPPORTED_SAMPLE_RATES,
+                index=SUPPORTED_SAMPLE_RATES.index(DEFAULT_SAMPLE_RATE),
+                key="browser_sr",
+            )
+        with opt2:
+            b_normalize = st.checkbox("Auto-Normalize Audio", value=True, key="browser_norm")
+        with opt3:
+            b_show_cam = st.checkbox("Show Browser Camera", value=True, key="browser_show_cam")
+
+        st.divider()
+        if b_show_cam:
+            bc1, bc2 = st.columns(2)
+        else:
+            bc1, bc2 = st.container(), None
+
         with bc1:
             st.markdown("**Browser Microphone (`st.audio_input`)**")
             audio_file = st.audio_input("Record from your browser microphone", key="pi_browser_audio")
             if audio_file is not None:
                 raw_bytes = audio_file.getvalue()
-                if st.button("Analyze Browser Recording", type="primary", use_container_width=True):
-                    try:
-                        samples, sr_b = parse_wav_bytes(raw_bytes)
-                        rms_b = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) if samples.size else 0.0
-                        peak_b = float(np.max(np.abs(samples))) if samples.size else 0.0
-                        res = RecordingResult(
-                            samples=samples,
-                            sample_rate=sr_b,
-                            duration_s=(samples.size / float(sr_b)) if sr_b > 0 else 0.0,
-                            sample_count=int(samples.size),
-                            rms=rms_b,
-                            peak=peak_b,
-                            device_name="Browser Microphone",
-                            captured_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                            status="OK",
-                        )
-                        st.session_state.last_recording = res
-                        st.session_state.mic_status = "CAPTURED"
-                        logger.info("MICROPHONE", f"Browser audio captured ({res.sample_count} samples @ {res.sample_rate} Hz, RMS={res.rms:.4f}).")
-                        _process_and_store(res.samples, res.sample_rate, normalize=True, source_label="Browser Microphone")
-                        st.success(f"Captured {res.duration_s:.2f} s ({res.sample_count:,} samples) — sent to Signal Processing & Cartesian Data.")
-                    except Exception as exc:
-                        st.session_state.mic_status = "ERROR"
-                        logger.error("MICROPHONE", f"Browser audio decode failed: {exc}")
-                        st.error(f"Could not decode browser audio: {exc}")
-        with bc2:
-            st.markdown("**Browser Camera (`st.camera_input`)**")
-            cam_file = st.camera_input("Capture from your browser camera", key="pi_browser_cam")
-            if cam_file is not None:
-                rgb, brightness = decode_camera_bytes(cam_file.getvalue())
-                if rgb is not None:
-                    st.caption(f"Camera Brightness: **`{brightness:.2f}`** • Shape: `{rgb.shape[1]}×{rgb.shape[0]}`")
-                    logger.info("CAMERA", f"Browser camera frame captured (brightness={brightness:.2f}).")
+                ba1, ba2 = st.columns(2)
+                with ba1:
+                    if st.button("Analyze Browser Recording", type="primary", use_container_width=True):
+                        try:
+                            samples, sr_b = parse_wav_bytes(raw_bytes)
+                            # Resample if browser mic rate differs from target rate
+                            if samples.size > 0 and int(sr_b) != int(b_target_sr):
+                                new_len = max(1, int(round(samples.size * (float(b_target_sr) / float(sr_b)))))
+                                x_old = np.linspace(0.0, 1.0, samples.size)
+                                x_new = np.linspace(0.0, 1.0, new_len)
+                                samples = np.interp(x_new, x_old, samples).astype(np.float32)
+                                sr_b = int(b_target_sr)
+                            rms_b = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) if samples.size else 0.0
+                            peak_b = float(np.max(np.abs(samples))) if samples.size else 0.0
+                            res = RecordingResult(
+                                samples=samples,
+                                sample_rate=sr_b,
+                                duration_s=(samples.size / float(sr_b)) if sr_b > 0 else 0.0,
+                                sample_count=int(samples.size),
+                                rms=rms_b,
+                                peak=peak_b,
+                                device_name="Browser Microphone",
+                                captured_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                status="OK",
+                            )
+                            st.session_state.last_recording = res
+                            st.session_state.mic_status = "CAPTURED"
+                            logger.info("MICROPHONE", f"Browser audio captured ({res.sample_count} samples @ {res.sample_rate} Hz, RMS={res.rms:.4f}).")
+                            _process_and_store(res.samples, res.sample_rate, normalize=b_normalize, source_label="Browser Microphone")
+                            st.success(f"Captured {res.duration_s:.2f} s ({res.sample_count:,} samples @ {res.sample_rate} Hz) — sent to Signal Processing & Cartesian Data.")
+                        except Exception as exc:
+                            st.session_state.mic_status = "ERROR"
+                            logger.error("MICROPHONE", f"Browser audio decode failed: {exc}")
+                            st.error(f"Could not decode browser audio: {exc}")
+                with ba2:
+                    st.download_button(
+                        "Download Browser WAV",
+                        data=raw_bytes,
+                        file_name="browser_mic_recording.wav",
+                        mime="audio/wav",
+                        use_container_width=True,
+                    )
+
+        if bc2 is not None:
+            with bc2:
+                st.markdown("**Browser Camera (`st.camera_input`)**")
+                cam_file = st.camera_input("Capture from your browser camera", key="pi_browser_cam")
+                if cam_file is not None:
+                    rgb, brightness = decode_camera_bytes(cam_file.getvalue())
+                    if rgb is not None:
+                        st.caption(f"Camera Brightness: **`{brightness:.2f}`** • Resolution: `{rgb.shape[1]}×{rgb.shape[0]}`")
+                        logger.info("CAMERA", f"Browser camera frame captured (brightness={brightness:.2f}).")
 
     with tab_webrtc:
         st.caption(
