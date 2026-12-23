@@ -32,6 +32,13 @@ from config import (
     SUPPORTED_WAVEFORMS,
 )
 from modules.audio_processor import AudioProcessor, ProcessingResult
+from modules.browser_capture import (
+    WEBRTC_AVAILABLE,
+    WEBRTC_ERROR,
+    decode_camera_bytes,
+    parse_wav_bytes,
+    start_browser_webrtc,
+)
 from modules.camera import CameraManager
 from modules.cartesian_data import CartesianDataStore
 from modules.feedback_analyzer import FeedbackAnalyzer, FeedbackResult
@@ -522,82 +529,149 @@ def _render_live_stream_monitor(
 
 
 def render_microphone() -> None:
-    st.header("Microphone Input")
+    st.header("Microphone Input & Camera Capture")
     mic: MicrophoneManager = st.session_state.mic
     camera: CameraManager = st.session_state.camera
     logger: SystemLogger = st.session_state.logger
 
-    col_cfg, col_ctrl = st.columns([1.2, 1])
-    with col_cfg:
-        dev_idx, dev_name = _select_input_device(mic, "mic")
-        sr = st.selectbox("Sample Rate (Hz)", SUPPORTED_SAMPLE_RATES, index=SUPPORTED_SAMPLE_RATES.index(DEFAULT_SAMPLE_RATE))
-        duration = st.slider("Recording Duration (s)", float(MIN_RECORD_DURATION), float(MAX_RECORD_DURATION), float(DEFAULT_RECORD_DURATION), 0.5)
-        enable_cam = st.checkbox("Show Live Camera Video while streaming", value=True, disabled=not camera.is_available)
-        cam_idx = st.number_input("Camera Index", min_value=0, max_value=5, value=0, step=1, disabled=not enable_cam or not camera.is_available)
-        if not camera.is_available:
-            st.caption(f"Camera unavailable: {camera.unavailable_reason}")
+    tab_browser, tab_webrtc, tab_local = st.tabs([
+        "🌐 Browser Capture (Cloud-Ready)",
+        "📡 Live WebRTC Stream",
+        "💻 Local Hardware (SoundDevice / OpenCV)",
+    ])
 
-    with col_ctrl:
-        st.markdown("**Capture Controls**")
-        b1, b2, b3 = st.columns(3)
-        with b1:
-            if st.button("Record Clip", type="primary", use_container_width=True, disabled=dev_idx is None or mic.is_recording):
-                logger.info("MICROPHONE", f"Microphone started ({dev_name}, {duration:.1f}s @ {sr} Hz).")
-                st.session_state.mic_status = "RECORDING"
-                with st.spinner(f"Recording {duration:.1f} s from {dev_name}..."):
-                    res = mic.record(duration_s=duration, sample_rate=sr, device_index=dev_idx, device_name=dev_name)
-                if res.status == "OK":
-                    st.session_state.last_recording = res
-                    st.session_state.mic_status = "CAPTURED"
-                    logger.info("MICROPHONE", f"Audio captured ({res.sample_count} samples, RMS={res.rms:.4f}, peak={res.peak:.4f}).")
-                    _process_and_store(res.samples, res.sample_rate, normalize=True, source_label="Microphone Clip")
-                else:
-                    st.session_state.mic_status = "ERROR"
-                    logger.error("MICROPHONE", res.error or "Unknown recording error.")
-                    st.error(res.error)
-                st.rerun()
-        with b2:
-            if st.button("Start Stream", use_container_width=True, disabled=dev_idx is None or mic.is_recording):
-                ok, err = mic.start_stream(sample_rate=sr, device_index=dev_idx, device_name=dev_name)
-                if ok:
-                    if enable_cam and camera.is_available:
-                        cam_ok, cam_err = camera.start(int(cam_idx))
-                        if cam_ok:
-                            logger.info("CAMERA", f"Live camera started (Camera {int(cam_idx)}).")
-                        else:
-                            logger.warning("CAMERA", cam_err or "Failed to open camera.")
-                    st.session_state.mic_status = "STREAMING"
-                    logger.info("MICROPHONE", f"Live stream started on {dev_name} ({sr} Hz).")
+    with tab_browser:
+        st.caption(
+            "Works on **Streamlit Cloud and local browsers**. Your browser asks directly for "
+            "microphone & camera permission — no server-side PortAudio devices required."
+        )
+        bc1, bc2 = st.columns(2)
+        with bc1:
+            st.markdown("**Browser Microphone (`st.audio_input`)**")
+            audio_file = st.audio_input("Record from your browser microphone", key="pi_browser_audio")
+            if audio_file is not None:
+                raw_bytes = audio_file.getvalue()
+                if st.button("Analyze Browser Recording", type="primary", use_container_width=True):
+                    try:
+                        samples, sr_b = parse_wav_bytes(raw_bytes)
+                        rms_b = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) if samples.size else 0.0
+                        peak_b = float(np.max(np.abs(samples))) if samples.size else 0.0
+                        res = RecordingResult(
+                            samples=samples,
+                            sample_rate=sr_b,
+                            duration_s=(samples.size / float(sr_b)) if sr_b > 0 else 0.0,
+                            sample_count=int(samples.size),
+                            rms=rms_b,
+                            peak=peak_b,
+                            device_name="Browser Microphone",
+                            captured_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            status="OK",
+                        )
+                        st.session_state.last_recording = res
+                        st.session_state.mic_status = "CAPTURED"
+                        logger.info("MICROPHONE", f"Browser audio captured ({res.sample_count} samples @ {res.sample_rate} Hz, RMS={res.rms:.4f}).")
+                        _process_and_store(res.samples, res.sample_rate, normalize=True, source_label="Browser Microphone")
+                        st.success(f"Captured {res.duration_s:.2f} s ({res.sample_count:,} samples) — sent to Signal Processing & Cartesian Data.")
+                    except Exception as exc:
+                        st.session_state.mic_status = "ERROR"
+                        logger.error("MICROPHONE", f"Browser audio decode failed: {exc}")
+                        st.error(f"Could not decode browser audio: {exc}")
+        with bc2:
+            st.markdown("**Browser Camera (`st.camera_input`)**")
+            cam_file = st.camera_input("Capture from your browser camera", key="pi_browser_cam")
+            if cam_file is not None:
+                rgb, brightness = decode_camera_bytes(cam_file.getvalue())
+                if rgb is not None:
+                    st.caption(f"Camera Brightness: **`{brightness:.2f}`** • Shape: `{rgb.shape[1]}×{rgb.shape[0]}`")
+                    logger.info("CAMERA", f"Browser camera frame captured (brightness={brightness:.2f}).")
+
+    with tab_webrtc:
+        st.caption(
+            "Continuous real-time **browser audio + video** streaming via WebRTC (`streamlit-webrtc`). "
+            "Works directly in modern browsers on both local and cloud deployments."
+        )
+        if WEBRTC_AVAILABLE:
+            start_browser_webrtc(key="pi-live-webrtc")
+        else:
+            st.info(
+                "WebRTC streaming requires `streamlit-webrtc` and `av`. "
+                "Install locally with `pip install streamlit-webrtc av` (or redeploy Streamlit Cloud — "
+                "both are already added to `requirements.txt`)."
+            )
+            st.caption(f"Current status: `{WEBRTC_ERROR}`")
+
+    with tab_local:
+        col_cfg, col_ctrl = st.columns([1.2, 1])
+        with col_cfg:
+            dev_idx, dev_name = _select_input_device(mic, "mic")
+            sr = st.selectbox("Sample Rate (Hz)", SUPPORTED_SAMPLE_RATES, index=SUPPORTED_SAMPLE_RATES.index(DEFAULT_SAMPLE_RATE))
+            duration = st.slider("Recording Duration (s)", float(MIN_RECORD_DURATION), float(MAX_RECORD_DURATION), float(DEFAULT_RECORD_DURATION), 0.5)
+            enable_cam = st.checkbox("Show Live Camera Video while streaming", value=True, disabled=not camera.is_available)
+            cam_idx = st.number_input("Camera Index", min_value=0, max_value=5, value=0, step=1, disabled=not enable_cam or not camera.is_available)
+            if not camera.is_available:
+                st.caption(f"Camera unavailable: {camera.unavailable_reason}")
+
+        with col_ctrl:
+            st.markdown("**Capture Controls**")
+            b1, b2, b3 = st.columns(3)
+            with b1:
+                if st.button("Record Clip", type="primary", use_container_width=True, disabled=dev_idx is None or mic.is_recording):
+                    logger.info("MICROPHONE", f"Microphone started ({dev_name}, {duration:.1f}s @ {sr} Hz).")
+                    st.session_state.mic_status = "RECORDING"
+                    with st.spinner(f"Recording {duration:.1f} s from {dev_name}..."):
+                        res = mic.record(duration_s=duration, sample_rate=sr, device_index=dev_idx, device_name=dev_name)
+                    if res.status == "OK":
+                        st.session_state.last_recording = res
+                        st.session_state.mic_status = "CAPTURED"
+                        logger.info("MICROPHONE", f"Audio captured ({res.sample_count} samples, RMS={res.rms:.4f}, peak={res.peak:.4f}).")
+                        _process_and_store(res.samples, res.sample_rate, normalize=True, source_label="Microphone Clip")
+                    else:
+                        st.session_state.mic_status = "ERROR"
+                        logger.error("MICROPHONE", res.error or "Unknown recording error.")
+                        st.error(res.error)
                     st.rerun()
-                else:
-                    st.session_state.mic_status = "ERROR"
-                    logger.error("MICROPHONE", err or "Failed to start stream.")
-                    st.error(err)
-        with b3:
-            if st.button("Stop Stream", use_container_width=True, disabled=not mic.is_recording):
-                camera.stop()
-                res = mic.stop_stream()
-                if res.status == "OK":
-                    st.session_state.last_recording = res
-                    st.session_state.mic_status = "CAPTURED"
-                    logger.info("MICROPHONE", f"Stream stopped — audio captured ({res.duration_s:.2f}s, {res.sample_count} samples).")
-                    _process_and_store(res.samples, res.sample_rate, normalize=True, source_label="Microphone Stream")
-                else:
-                    st.session_state.mic_status = "ERROR"
-                    logger.error("MICROPHONE", res.error or "No audio captured.")
-                    st.error(res.error)
-                st.rerun()
+            with b2:
+                if st.button("Start Stream", use_container_width=True, disabled=dev_idx is None or mic.is_recording):
+                    ok, err = mic.start_stream(sample_rate=sr, device_index=dev_idx, device_name=dev_name)
+                    if ok:
+                        if enable_cam and camera.is_available:
+                            cam_ok, cam_err = camera.start(int(cam_idx))
+                            if cam_ok:
+                                logger.info("CAMERA", f"Live camera started (Camera {int(cam_idx)}).")
+                            else:
+                                logger.warning("CAMERA", cam_err or "Failed to open camera.")
+                        st.session_state.mic_status = "STREAMING"
+                        logger.info("MICROPHONE", f"Live stream started on {dev_name} ({sr} Hz).")
+                        st.rerun()
+                    else:
+                        st.session_state.mic_status = "ERROR"
+                        logger.error("MICROPHONE", err or "Failed to start stream.")
+                        st.error(err)
+            with b3:
+                if st.button("Stop Stream", use_container_width=True, disabled=not mic.is_recording):
+                    camera.stop()
+                    res = mic.stop_stream()
+                    if res.status == "OK":
+                        st.session_state.last_recording = res
+                        st.session_state.mic_status = "CAPTURED"
+                        logger.info("MICROPHONE", f"Stream stopped — audio captured ({res.duration_s:.2f}s, {res.sample_count} samples).")
+                        _process_and_store(res.samples, res.sample_rate, normalize=True, source_label="Microphone Stream")
+                    else:
+                        st.session_state.mic_status = "ERROR"
+                        logger.error("MICROPHONE", res.error or "No audio captured.")
+                        st.error(res.error)
+                    st.rerun()
+
+            if mic.is_recording:
+                if enable_cam and not camera.is_active and camera.is_available:
+                    camera.start(int(cam_idx))
+                elif not enable_cam and camera.is_active:
+                    camera.stop()
+                st.error("● LIVE — Microphone stream is actively recording. Click **Stop Stream** when done.")
 
         if mic.is_recording:
-            if enable_cam and not camera.is_active and camera.is_available:
-                camera.start(int(cam_idx))
-            elif not enable_cam and camera.is_active:
-                camera.stop()
-            st.error("● LIVE — Microphone stream is actively recording. Click **Stop Stream** when done.")
-
-    if mic.is_recording:
-        st.divider()
-        _render_live_stream_monitor(mic, camera, show_camera=bool(enable_cam and camera.is_available))
+            st.divider()
+            _render_live_stream_monitor(mic, camera, show_camera=bool(enable_cam and camera.is_available))
 
     rec: Optional[RecordingResult] = st.session_state.last_recording
     if rec is not None and rec.samples.size > 0:

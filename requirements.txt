@@ -5,3 +5,5 @@ sounddevice>=0.4.6
 plotly>=5.18
 pandas>=2.0
 opencv-python-headless>=4.8
+streamlit-webrtc>=0.47
+av>=12.0
